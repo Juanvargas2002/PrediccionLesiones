@@ -75,6 +75,66 @@ MODELOS_GROQ = [
 # =======================================================
 # 2. FUNCIÓN DE RECOMENDACIÓN CON GROQ (> 200 CARACT. Y <= 400 PALABRAS)
 # =======================================================
+def obtener_contexto_rlhf() -> str:
+    """
+    Lee los últimos registros de feedback_logs.json de forma compacta
+    para aplicar Aprendizaje por Refuerzo en contexto (In-Context RLHF)
+    sin disparar el consumo de tokens.
+    """
+    if not os.path.exists(FEEDBACK_FILE):
+        return ""
+
+    try:
+        with open(FEEDBACK_FILE, "r", encoding="utf-8") as f:
+            contenido = f.read().strip()
+            if not contenido:
+                return ""
+            logs = json.loads(contenido)
+            if not isinstance(logs, list) or not logs:
+                return ""
+    except (json.JSONDecodeError, IOError):
+        return ""
+
+    positivos = []
+    negativos = []
+    total_pos = 0
+    total_neg = 0
+
+    for item in logs:
+        calif = str(item.get("calificacion", "")).lower().strip()
+        comentario = str(item.get("comentario", "")).strip()
+
+        es_positivo = calif in ("positivo", "like", "4", "5")
+        es_negativo = calif in ("negativo", "dislike", "1", "2")
+
+        if es_positivo:
+            total_pos += 1
+            if comentario:
+                positivos.append(comentario[:140])
+        elif es_negativo:
+            total_neg += 1
+            if comentario:
+                negativos.append(comentario[:140])
+            else:
+                # Si no dejó comentario, resumimos brevemente la respuesta criticada
+                resp = str(item.get("respuesta_llm", "")).strip()
+                if resp:
+                    negativos.append(f"Enfoque poco útil previo: '{resp[:90]}...'")
+
+    if total_pos == 0 and total_neg == 0:
+        return ""
+
+    bloque = f"\n[APRENDIZAJE POR REFUERZO - HISTORIAL HUMANO ({total_pos} positivos, {total_neg} negativos)]\n"
+    if positivos:
+        ultimos_pos = "; ".join(positivos[-2:])
+        bloque += f"Aspectos que los usuarios valoraron positivamente (mantener este estilo): {ultimos_pos}.\n"
+    if negativos:
+        ultimos_neg = "; ".join(negativos[-3:])
+        bloque += f"Críticas o fallos señalados por usuarios en respuestas previas (EVITAR estrictamente): {ultimos_neg}.\n"
+
+    return bloque
+
+
 def generar_recomendacion_groq(datos_atleta: dict, probabilidad: float, nivel_riesgo: str) -> tuple[str, str]:
     """
     Envía la predicción y el perfil biomecánico a Groq usando 'openai/gpt-oss-120b' (on_demand).
@@ -94,12 +154,15 @@ def generar_recomendacion_groq(datos_atleta: dict, probabilidad: float, nivel_ri
     )
 
     detalles_atleta = ", ".join([f"{k}: {v}" for k, v in datos_atleta.items()])
+    contexto_rlhf = obtener_contexto_rlhf()
+    if contexto_rlhf:
+        print("[*] Inyectando historial RLHF al prompt para adaptar la respuesta.", flush=True)
 
     user_prompt = f"""
 El modelo de inteligencia artificial ha estimado una probabilidad de lesión del {porcentaje}% con un nivel de riesgo clasificado como '{nivel_riesgo}' (umbral: {decision_threshold}).
 Parámetros biomecánicos registrados del deportista: {detalles_atleta}.
-
-Con base en estos datos, redacta tu recomendación preventiva en dos o tres párrafos de texto continuo y natural.
+{contexto_rlhf}
+Con base en estos datos y tomando en cuenta las preferencias humanas previas si existen, redacta tu recomendación preventiva en dos o tres párrafos de texto continuo y natural.
 Explica cómo debe ajustar las cargas de entrenamiento, qué medidas de descanso y recuperación muscular debe tomar, y qué precauciones articulares son prioritarias.
 Recuerda: solo prosa natural, sin tablas, sin listas con viñetas ni líneas divisorias. Máximo 400 palabras y más de 200 caracteres.
 """.strip()
